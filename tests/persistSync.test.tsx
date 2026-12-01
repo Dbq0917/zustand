@@ -757,4 +757,111 @@ describe('persist middleware with sync configuration', () => {
     expect(useBoundStore.persist.hasHydrated()).toBe(true)
     expect(setItem).toBeCalledTimes(0)
   })
+
+  it('merges external storage changes without losing unpersisted fields or writing back', () => {
+    type Persisted = { theme: string }
+    type StoreState = Persisted & { draft: string }
+
+    let raw = JSON.stringify({ state: { theme: 'light' }, version: 0 })
+    const listeners = new Set<(value: string | null) => void>()
+    const setItem = vi.fn((_name: string, value: string) => {
+      raw = value
+    })
+
+    const storage = {
+      getItem: () => raw,
+      setItem,
+      removeItem: () => {
+        raw = ''
+      },
+      subscribe: (name: string, listener: (value: string | null) => void) => {
+        expect(name).toBe('test-storage')
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      },
+    }
+
+    const useBoundStore = create<StoreState>()(
+      persist(
+        () => ({
+          theme: 'light',
+          draft: '',
+        }),
+        {
+          name: 'test-storage',
+          storage: createJSONStorage(() => storage),
+          partialize: (state) => ({ theme: state.theme }),
+        },
+      ),
+    )
+
+    // A local, unpersisted draft must survive the incoming storage change
+    useBoundStore.setState({ draft: 'unsaved text' })
+
+    // Simulate the settings tab persisting a new theme
+    raw = JSON.stringify({ state: { theme: 'dark' }, version: 0 })
+    listeners.forEach((listener) => listener(raw))
+
+    expect(useBoundStore.getState()).toEqual({
+      theme: 'dark',
+      draft: 'unsaved text',
+    })
+    // The received value must never be written back: only the local
+    // setState above triggered a single write
+    expect(setItem).toBeCalledTimes(1)
+    expect(setItem).toBeCalledWith(
+      'test-storage',
+      JSON.stringify({ state: { theme: 'light' }, version: 0 }),
+    )
+  })
+
+  it('does not re-render when storage notifies the same value', () => {
+    let raw = { state: { count: 1 }, version: 0 }
+    const listeners = new Set<(value: typeof raw | null) => void>()
+    const setItem = vi.fn()
+    const notify = (nextRaw: typeof raw) => {
+      raw = nextRaw
+      listeners.forEach((listener) => listener(raw))
+    }
+
+    const storage = {
+      getItem: () => raw,
+      setItem,
+      removeItem: () => {},
+      subscribe: (
+        name: string,
+        listener: (value: typeof raw | null) => void,
+      ) => {
+        expect(name).toBe('test-storage')
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      },
+    }
+
+    const useBoundStore = create(
+      persist(() => ({ count: 0 }), {
+        name: 'test-storage',
+        storage,
+      }),
+    )
+
+    const listener = vi.fn()
+    useBoundStore.subscribe(listener)
+
+    // Repeated notifications carrying the same value must be ignored
+    notify(raw)
+    notify(raw)
+    expect(listener).not.toBeCalled()
+    expect(setItem).not.toBeCalled()
+
+    // A genuinely different value still propagates exactly once
+    notify({ state: { count: 2 }, version: 0 })
+    expect(useBoundStore.getState()).toEqual({ count: 2 })
+    expect(listener).toBeCalledTimes(1)
+    expect(setItem).not.toBeCalled()
+  })
 })

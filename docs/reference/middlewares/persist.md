@@ -61,6 +61,11 @@ persist<T, U = T>(stateCreatorFn: StateCreator<T, [], []>, persistOptions: Persi
     > runtime. For production use, implement a custom `PersistStorage` that validates the
     > deserialized value — for example with a schema validation library such as
     > [Zod](https://zod.dev).
+    > A storage may additionally expose an optional `subscribe(name, listener)` method that
+    > returns an unsubscribe function. When present, the middleware listens for external changes
+    > (for example an update made in another tab), re-reads the stored value, and merges it into
+    > the current state with `merge`, so unpersisted fields are kept. Values received this way are
+    > never written back to storage, and notifications carrying an unchanged value are ignored.
   - **optional** `partialize`: A function to filter state fields before persisting it.
   - **optional** `onRehydrateStorage`: A function or function returning a function that allows
     custom logic before and after state rehydration.

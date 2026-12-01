@@ -1,3 +1,4 @@
+import { shallow } from '../shallow.ts'
 import type {
   StateCreator,
   StoreApi,
@@ -8,6 +9,15 @@ export interface StateStorage<R = unknown> {
   getItem: (name: string) => string | null | PromiseLike<string | null>
   setItem: (name: string, value: string) => R
   removeItem: (name: string) => R
+  /**
+   * Optional subscription to external storage changes (e.g. another tab).
+   * The listener receives the new raw value, or `null` when the item was
+   * removed. Returns an unsubscribe function.
+   */
+  subscribe?: (
+    name: string,
+    listener: (value: string | null) => void,
+  ) => () => void
 }
 
 export type StorageValue<S> = {
@@ -21,6 +31,15 @@ export interface PersistStorage<S, R = unknown> {
   ) => StorageValue<S> | null | PromiseLike<StorageValue<S> | null>
   setItem: (name: string, value: StorageValue<S>) => R
   removeItem: (name: string) => R
+  /**
+   * Optional subscription to external storage changes (e.g. another tab).
+   * The listener receives the new deserialized value, or `null` when the
+   * item was removed. Returns an unsubscribe function.
+   */
+  subscribe?: (
+    name: string,
+    listener: (value: StorageValue<S> | null) => void,
+  ) => () => void
 }
 
 type JsonStorageOptions = {
@@ -56,6 +75,13 @@ export function createJSONStorage<S, R = unknown>(
     setItem: (name, newValue) =>
       storage.setItem(name, JSON.stringify(newValue, options?.replacer)),
     removeItem: (name) => storage.removeItem(name),
+  }
+  if (storage.subscribe) {
+    persistStorage.subscribe = (name, listener) =>
+      storage.subscribe!(name, (str) => {
+        const value = str === null ? null : JSON.parse(str, options?.reviver)
+        listener(value as StorageValue<S> | null)
+      })
   }
   return persistStorage
 }
@@ -190,6 +216,9 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
   // Counter to track hydration versions and prevent race conditions
   // when multiple rehydrate() calls happen concurrently
   let hydrationVersion = 0
+  // Last state written to or read from storage, used to ignore storage
+  // notifications carrying the same value (including our own writes).
+  let lastPersistedState: S | undefined
   const hydrationListeners = new Set<PersistListener<S>>()
   const finishHydrationListeners = new Set<PersistListener<S>>()
   let storage = options.storage
@@ -209,6 +238,7 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
 
   const setItem = () => {
     const state = options.partialize({ ...get() })
+    lastPersistedState = state as S
     return (storage as PersistStorage<S, unknown>).setItem(options.name, {
       state,
       version: options.version,
@@ -292,6 +322,9 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
           migratedState as S,
           get() ?? configResult,
         )
+        if (migratedState !== undefined) {
+          lastPersistedState = migratedState
+        }
 
         set(stateFromStorage as S, true)
         if (migrated) {
@@ -365,6 +398,34 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
       }
     },
   }
+
+  const activeStorage = storage
+  activeStorage?.subscribe?.(options.name, () => {
+    // Re-read from storage rather than trusting the notification payload,
+    // then merge it back into the in-memory state. The raw internal `set`
+    // is used so a value received from storage is never written back,
+    // which would otherwise ping-pong notifications between tabs.
+    toThenable(activeStorage.getItem.bind(activeStorage))(options.name).then(
+      (deserializedStorageValue) => {
+        if (!deserializedStorageValue) {
+          return
+        }
+        const persistedState = deserializedStorageValue.state
+        if (
+          lastPersistedState !== undefined &&
+          shallow(persistedState, lastPersistedState)
+        ) {
+          return
+        }
+        lastPersistedState = persistedState
+        const mergedState = options.merge(
+          persistedState as S,
+          get() ?? configResult,
+        )
+        set(mergedState, true)
+      },
+    )
+  })
 
   if (!options.skipHydration) {
     hydrate()
