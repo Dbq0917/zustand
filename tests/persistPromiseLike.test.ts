@@ -88,7 +88,7 @@ it('waits for a PromiseLike migration before writing the migrated state', async 
   await hydration
 
   expect(store.getState()).toEqual(migrated)
-  expect(setItem).toHaveBeenCalledExactlyOnceWith('test-storage', {
+  expect(setItem).toHaveBeenCalledExactlyOnceWith('zustand:test-storage', {
     state: migrated,
     version: 1,
   })

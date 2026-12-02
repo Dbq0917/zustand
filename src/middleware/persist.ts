@@ -28,6 +28,35 @@ type JsonStorageOptions = {
   replacer?: (key: string, value: unknown) => unknown
 }
 
+const PERSIST_STORAGE_PREFIX = 'zustand:'
+const LEGACY_STORAGE_PREFIXES = ['zustand-persist:', 'persist:']
+
+const normalizeStorageName = (name: string) => {
+  let normalized = name.trim()
+  let stripped = true
+  while (stripped) {
+    stripped = false
+    for (const prefix of [PERSIST_STORAGE_PREFIX, ...LEGACY_STORAGE_PREFIXES]) {
+      if (normalized.startsWith(prefix)) {
+        normalized = normalized.slice(prefix.length)
+        stripped = true
+      }
+    }
+  }
+  return normalized
+}
+
+const getStorageKey = (name: string) =>
+  `${PERSIST_STORAGE_PREFIX}${normalizeStorageName(name)}`
+
+const getLegacyStorageKeys = (name: string) => {
+  const normalized = normalizeStorageName(name)
+  const storageKey = getStorageKey(name)
+  return Array.from(new Set([name.trim(), normalized])).filter(
+    (legacyKey) => legacyKey !== '' && legacyKey !== storageKey,
+  )
+}
+
 export function createJSONStorage<S, R = unknown>(
   getStorage: () => StateStorage<R>,
   options?: JsonStorageOptions,
@@ -148,6 +177,13 @@ type StorePersist<S, Ps, Pr> = S extends {
 const isPromiseLike = (value: unknown): value is PromiseLike<unknown> =>
   typeof (value as PromiseLike<unknown>)?.then === 'function'
 
+// Concurrent first reads of the same store (for example two tabs opening at
+// once) share a single legacy-key migration.
+const pendingLegacyMigrations = new Map<
+  string,
+  PromiseLike<StorageValue<unknown> | null>
+>()
+
 const toSyncThenable = <Value>(value: Value): PromiseLike<Value> => ({
   then(onFulfilled) {
     return onFulfilled
@@ -209,9 +245,106 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
 
   const setItem = () => {
     const state = options.partialize({ ...get() })
-    return (storage as PersistStorage<S, unknown>).setItem(options.name, {
-      state,
-      version: options.version,
+    return (storage as PersistStorage<S, unknown>).setItem(
+      getStorageKey(options.name),
+      {
+        state,
+        version: options.version,
+      },
+    )
+  }
+
+  const readItem = (name: string) =>
+    toThenable((storage as PersistStorage<S, unknown>).getItem.bind(storage))(
+      name,
+    )
+
+  const writeItem = (name: string, value: StorageValue<S>) =>
+    toThenable(([itemName, itemValue]: [string, StorageValue<S>]) =>
+      (storage as PersistStorage<S, unknown>).setItem(itemName, itemValue),
+    )([name, value])
+
+  const removeItems = (names: string[]): PromiseLike<void> =>
+    names.reduce<PromiseLike<void>>(
+      (chain, name) =>
+        chain
+          .then(() =>
+            toThenable(
+              (storage as PersistStorage<S, unknown>).removeItem.bind(storage),
+            )(name),
+          )
+          .then(() => undefined),
+      toSyncThenable(undefined),
+    )
+
+  const readStoredValue = () => {
+    const storageKey = getStorageKey(options.name)
+    const legacyKeys = getLegacyStorageKeys(options.name)
+
+    const readLegacyValues = (
+      index: number,
+      found: { key: string; value: StorageValue<S> }[],
+    ): PromiseLike<{ key: string; value: StorageValue<S> }[]> => {
+      if (index >= legacyKeys.length) {
+        return toSyncThenable(found)
+      }
+      const legacyKey = legacyKeys[index] as string
+      return readItem(legacyKey).then((value) => {
+        if (value) {
+          found.push({ key: legacyKey, value: value as StorageValue<S> })
+        }
+        return readLegacyValues(index + 1, found)
+      })
+    }
+
+    const migrateLegacyValue = () => {
+      const migration = readLegacyValues(0, []).then((legacyValues) => {
+        if (legacyValues.length === 0) {
+          return null
+        }
+
+        const legacyValue = legacyValues[0]!.value
+        return writeItem(storageKey, legacyValue)
+          .then(() => removeItems(legacyValues.map(({ key }) => key)))
+          .then(() => legacyValue)
+      })
+      pendingLegacyMigrations.set(
+        storageKey,
+        migration as PromiseLike<StorageValue<unknown> | null>,
+      )
+      migration.then(
+        () => {
+          if (pendingLegacyMigrations.get(storageKey) === migration) {
+            pendingLegacyMigrations.delete(storageKey)
+          }
+        },
+        () => {
+          if (pendingLegacyMigrations.get(storageKey) === migration) {
+            pendingLegacyMigrations.delete(storageKey)
+          }
+        },
+      )
+      return migration
+    }
+
+    return readItem(storageKey).then((currentValue) => {
+      if (currentValue) {
+        return currentValue
+      }
+
+      const existingMigration = pendingLegacyMigrations.get(storageKey)
+      const pendingMigration = existingMigration ?? migrateLegacyValue()
+      return pendingMigration.then((legacyValue) => {
+        if (legacyValue) {
+          return legacyValue
+        }
+        if (existingMigration) {
+          // Another reader may have completed the migration between our
+          // canonical read and the shared migration result.
+          return readItem(storageKey).then((latestValue) => latestValue)
+        }
+        return null
+      })
     })
   }
 
@@ -255,8 +388,7 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
     const postRehydrationCallback =
       options.onRehydrateStorage?.(get() ?? configResult) || undefined
 
-    // bind is used to avoid `TypeError: Illegal invocation` error
-    return toThenable(storage.getItem.bind(storage))(options.name)
+    return readStoredValue()
       .then((deserializedStorageValue) => {
         if (deserializedStorageValue) {
           if (
@@ -339,7 +471,11 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
     },
     clearStorage: () => {
       ++hydrationVersion
-      storage?.removeItem(options.name)
+      const storageKey = getStorageKey(options.name)
+      const legacyKeys = getLegacyStorageKeys(options.name)
+      ;[storageKey, ...legacyKeys].forEach((name) => {
+        storage?.removeItem(name)
+      })
     },
     getOptions: () => options,
     rehydrate: () => {

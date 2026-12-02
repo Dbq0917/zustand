@@ -66,10 +66,10 @@ describe('persist middleware with sync configuration', () => {
 
     expect(useBoundStore.getState()).toEqual({
       count: 42,
-      name: 'test-storage',
+      name: 'zustand:test-storage',
     })
     expect(onRehydrateStorageSpy).toBeCalledWith(
-      { count: 42, name: 'test-storage' },
+      { count: 42, name: 'zustand:test-storage' },
       undefined,
     )
   })
@@ -119,7 +119,7 @@ describe('persist middleware with sync configuration', () => {
     useBoundStore.setState({ count: 42 })
     expect(useBoundStore.getState()).toEqual({ count: 42 })
     expect(setItemSpy).toBeCalledWith(
-      'test-storage',
+      'zustand:test-storage',
       JSON.stringify({ state: { count: 42 }, version: 0 }),
     )
 
@@ -161,7 +161,7 @@ describe('persist middleware with sync configuration', () => {
     expect(useBoundStore.getState()).toEqual({ count: 99 })
     expect(migrateSpy).toBeCalledWith({ count: 42 }, 12)
     expect(setItemSpy).toBeCalledWith(
-      'test-storage',
+      'zustand:test-storage',
       JSON.stringify({
         state: { count: 99 },
         version: 13,
@@ -401,7 +401,7 @@ describe('persist middleware with sync configuration', () => {
 
     useBoundStore.setState({})
     expect(setItemSpy).toBeCalledWith(
-      'test-storage',
+      'zustand:test-storage',
       JSON.stringify({
         state: {
           object: {
@@ -457,7 +457,7 @@ describe('persist middleware with sync configuration', () => {
 
     useBoundStore.setState({})
     expect(setItemSpy).toBeCalledWith(
-      'test-storage',
+      'zustand:test-storage',
       '{"state":{"count":0},"version":0}',
     )
 
@@ -470,7 +470,7 @@ describe('persist middleware with sync configuration', () => {
     })
     useBoundStore.setState({})
     expect(setItemSpy).toBeCalledWith(
-      'test-storage-2',
+      'zustand:test-storage-2',
       '{"state":{},"version":0}',
     )
   })
@@ -624,10 +624,10 @@ describe('persist middleware with sync configuration', () => {
 
     expect(useBoundStore.getState()).toEqual({
       count: 42,
-      name: 'test-storage',
+      name: 'zustand:test-storage',
     })
     expect(onRehydrateStorageSpy).toHaveBeenCalledWith(
-      { count: 42, name: 'test-storage' },
+      { count: 42, name: 'zustand:test-storage' },
       undefined,
     )
   })
@@ -716,7 +716,7 @@ describe('persist middleware with sync configuration', () => {
       map: updatedMap,
     })
     expect(setItemSpy).toBeCalledWith(
-      'test-storage',
+      'zustand:test-storage',
       JSON.stringify({
         state: { map: { type: 'Map', value: [['foo', 'bar']] } },
         version: 0,
@@ -756,5 +756,75 @@ describe('persist middleware with sync configuration', () => {
 
     expect(useBoundStore.persist.hasHydrated()).toBe(true)
     expect(setItem).toBeCalledTimes(0)
+  })
+
+  it('migrates the legacy storage key and removes it', () => {
+    const legacyValue = JSON.stringify({
+      state: { count: 42 },
+      version: 0,
+    })
+    const values = new Map<string, string>([['test-storage', legacyValue]])
+    const setItem = vi.fn((name: string, value: string) => {
+      values.set(name, value)
+    })
+    const removeItem = vi.fn((name: string) => {
+      values.delete(name)
+    })
+    const storage = {
+      getItem: (name: string) => values.get(name) ?? null,
+      setItem,
+      removeItem,
+    }
+
+    const useBoundStore = create(
+      persist(() => ({ count: 0 }), {
+        name: 'test-storage',
+        storage: createJSONStorage(() => storage),
+      }),
+    )
+
+    expect(useBoundStore.getState()).toEqual({ count: 42 })
+    expect(values.get('zustand:test-storage')).toBe(legacyValue)
+    expect(values.has('test-storage')).toBe(false)
+    expect(setItem).toHaveBeenCalledTimes(1)
+    expect(removeItem).toHaveBeenCalledTimes(1)
+    expect(removeItem).toHaveBeenCalledWith('test-storage')
+  })
+
+  it('migrates the legacy storage key only once across concurrent opens', () => {
+    const legacyValue = JSON.stringify({
+      state: { count: 42 },
+      version: 0,
+    })
+    const values = new Map<string, string>([['test-storage', legacyValue]])
+    const setItem = vi.fn((name: string, value: string) => {
+      values.set(name, value)
+    })
+    const removeItem = vi.fn((name: string) => {
+      values.delete(name)
+    })
+    const storage = {
+      getItem: (name: string) => values.get(name) ?? null,
+      setItem,
+      removeItem,
+    }
+
+    const createStore = () =>
+      create(
+        persist(() => ({ count: 0 }), {
+          name: 'test-storage',
+          storage: createJSONStorage(() => storage),
+        }),
+      )
+
+    const first = createStore()
+    const second = createStore()
+
+    expect(first.getState()).toEqual({ count: 42 })
+    expect(second.getState()).toEqual({ count: 42 })
+    expect(values.get('zustand:test-storage')).toBe(legacyValue)
+    expect(values.has('test-storage')).toBe(false)
+    expect(setItem).toHaveBeenCalledTimes(1)
+    expect(removeItem).toHaveBeenCalledTimes(1)
   })
 })

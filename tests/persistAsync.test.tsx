@@ -98,10 +98,10 @@ describe('persist middleware with async configuration', () => {
     expect(screen.getByText('count: 0, name: empty')).toBeInTheDocument()
     await act(() => vi.advanceTimersByTimeAsync(10))
     expect(
-      screen.getByText('count: 42, name: test-storage'),
+      screen.getByText('count: 42, name: zustand:test-storage'),
     ).toBeInTheDocument()
     expect(onRehydrateStorageSpy).toHaveBeenCalledWith(
-      { count: 42, name: 'test-storage' },
+      { count: 42, name: 'zustand:test-storage' },
       undefined,
     )
   })
@@ -175,7 +175,7 @@ describe('persist middleware with async configuration', () => {
     )
 
     expect(screen.getByText('count: 0')).toBeInTheDocument()
-    await act(() => vi.advanceTimersByTimeAsync(10))
+    await act(() => vi.advanceTimersByTimeAsync(20))
     expect(onRehydrateStorageSpy).toHaveBeenCalledWith({ count: 0 }, undefined)
 
     // Write something to the store
@@ -184,7 +184,7 @@ describe('persist middleware with async configuration', () => {
     })
     expect(screen.getByText('count: 42')).toBeInTheDocument()
     expect(setItemSpy).toHaveBeenCalledWith(
-      'test-storage',
+      'zustand:test-storage',
       JSON.stringify({ state: { count: 42 }, version: 0 }),
     )
 
@@ -259,7 +259,7 @@ describe('persist middleware with async configuration', () => {
     expect(screen.getByText('count: 99')).toBeInTheDocument()
     expect(migrateSpy).toHaveBeenCalledWith({ count: 42 }, 12)
     expect(setItemSpy).toHaveBeenCalledWith(
-      'test-storage',
+      'zustand:test-storage',
       JSON.stringify({
         state: { count: 99 },
         version: 13,
@@ -657,11 +657,11 @@ describe('persist middleware with async configuration', () => {
       }),
     )
     expect(useBoundStore.persist.hasHydrated()).toBe(false)
-    await act(() => vi.advanceTimersByTimeAsync(10))
+    await act(() => vi.advanceTimersByTimeAsync(20))
     expect(useBoundStore.persist.hasHydrated()).toBe(true)
 
     const rehydratePromise = useBoundStore.persist.rehydrate()
-    await act(() => vi.advanceTimersByTimeAsync(10))
+    await act(() => vi.advanceTimersByTimeAsync(20))
     await rehydratePromise
     expect(useBoundStore.persist.hasHydrated()).toBe(true)
   })
@@ -709,10 +709,10 @@ describe('persist middleware with async configuration', () => {
 
     expect(useBoundStore.getState()).toEqual({
       count: 42,
-      name: 'test-storage',
+      name: 'zustand:test-storage',
     })
     expect(onRehydrateStorageSpy).toHaveBeenCalledWith(
-      { count: 42, name: 'test-storage' },
+      { count: 42, name: 'zustand:test-storage' },
       undefined,
     )
   })
@@ -850,7 +850,7 @@ describe('persist middleware with async configuration', () => {
       </StrictMode>,
     )
 
-    await act(() => vi.advanceTimersByTimeAsync(10))
+    await act(() => vi.advanceTimersByTimeAsync(20))
     expect(screen.getByText('map: bar')).toBeInTheDocument()
     expect(onRehydrateStorageSpy).toHaveBeenCalledWith(
       { map: new Map([['foo', 'bar']]) },
@@ -889,7 +889,7 @@ describe('persist middleware with async configuration', () => {
     )
 
     expect(screen.getByText('map-content:')).toBeInTheDocument()
-    await act(() => vi.advanceTimersByTimeAsync(10))
+    await act(() => vi.advanceTimersByTimeAsync(20))
     expect(onRehydrateStorageSpy).toHaveBeenCalledWith({ map }, undefined)
 
     // Write something to the store
@@ -900,7 +900,7 @@ describe('persist middleware with async configuration', () => {
     expect(screen.getByText('map-content: bar')).toBeInTheDocument()
 
     expect(setItemSpy).toHaveBeenCalledWith(
-      'test-storage',
+      'zustand:test-storage',
       JSON.stringify({
         state: { map: { type: 'Map', value: [['foo', 'bar']] } },
         version: 0,
@@ -1063,6 +1063,91 @@ describe('persist middleware with async configuration', () => {
     // Final state should be from second hydration's migration
     expect(useBoundStore.getState().count).toBe(10)
   })
+
+  it('migrates the legacy storage key and removes it', async () => {
+    const legacyValue = JSON.stringify({
+      state: { count: 42 },
+      version: 0,
+    })
+    const values = new Map<string, string>([['test-storage', legacyValue]])
+    const getItem = vi.fn(async (name: string) => {
+      await sleep(10)
+      return values.get(name) ?? null
+    })
+    const setItem = vi.fn(async (name: string, value: string) => {
+      await sleep(10)
+      values.set(name, value)
+    })
+    const removeItem = vi.fn(async (name: string) => {
+      await sleep(10)
+      values.delete(name)
+    })
+    const storage = { getItem, setItem, removeItem }
+
+    const store = createStore(
+      persist(() => ({ count: 0 }), {
+        name: 'test-storage',
+        storage: createJSONStorage(() => storage),
+        skipHydration: true,
+      }),
+    )
+
+    const hydration = store.persist.rehydrate()
+    await vi.advanceTimersByTimeAsync(50)
+    await hydration
+
+    expect(store.getState()).toEqual({ count: 42 })
+    expect(values.get('zustand:test-storage')).toBe(legacyValue)
+    expect(values.has('test-storage')).toBe(false)
+    expect(setItem).toHaveBeenCalledTimes(1)
+    expect(removeItem).toHaveBeenCalledTimes(1)
+    expect(removeItem).toHaveBeenCalledWith('test-storage')
+  })
+
+  it('migrates the legacy storage key only once across concurrent opens', async () => {
+    const legacyValue = JSON.stringify({
+      state: { count: 42 },
+      version: 0,
+    })
+    const values = new Map<string, string>([['test-storage', legacyValue]])
+    const getItem = vi.fn(async (name: string) => {
+      await sleep(10)
+      return values.get(name) ?? null
+    })
+    const setItem = vi.fn(async (name: string, value: string) => {
+      await sleep(10)
+      values.set(name, value)
+    })
+    const removeItem = vi.fn(async (name: string) => {
+      await sleep(10)
+      values.delete(name)
+    })
+    const storage = { getItem, setItem, removeItem }
+
+    const createStoreInstance = () =>
+      createStore(
+        persist(() => ({ count: 0 }), {
+          name: 'test-storage',
+          storage: createJSONStorage(() => storage),
+          skipHydration: true,
+        }),
+      )
+
+    const first = createStoreInstance()
+    const second = createStoreInstance()
+    const firstHydration = first.persist.rehydrate()
+    const secondHydration = second.persist.rehydrate()
+
+    await vi.advanceTimersByTimeAsync(50)
+    await Promise.all([firstHydration, secondHydration])
+
+    expect(first.getState()).toEqual({ count: 42 })
+    expect(second.getState()).toEqual({ count: 42 })
+    expect(values.get('zustand:test-storage')).toBe(legacyValue)
+    expect(values.has('test-storage')).toBe(false)
+    expect(setItem).toHaveBeenCalledTimes(1)
+    expect(removeItem).toHaveBeenCalledTimes(1)
+  })
 })
 
 type Deferred<T> = {
@@ -1102,7 +1187,7 @@ describe('persist clearStorage hydration generation', () => {
     storedValue.resolve({ state: { count: 1 }, version: 0 })
     await hydration
 
-    expect(removeItem).toHaveBeenCalledTimes(1)
+    expect(removeItem).toHaveBeenCalledTimes(2)
     expect(store.getState().count).toBe(0)
   })
 
@@ -1130,7 +1215,7 @@ describe('persist clearStorage hydration generation', () => {
     migratedValue.resolve({ count: 2 })
     await hydration
 
-    expect(removeItem).toHaveBeenCalledTimes(1)
+    expect(removeItem).toHaveBeenCalledTimes(2)
     expect(store.getState().count).toBe(0)
   })
 
@@ -1188,7 +1273,7 @@ describe('persist clearStorage hydration generation', () => {
     await store.persist.rehydrate()
     store.persist.clearStorage()
 
-    expect(removeItem).toHaveBeenCalledTimes(1)
+    expect(removeItem).toHaveBeenCalledTimes(2)
     expect(store.getState().count).toBe(1)
   })
 

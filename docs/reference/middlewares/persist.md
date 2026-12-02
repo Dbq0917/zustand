@@ -49,7 +49,13 @@ persist<T, U = T>(stateCreatorFn: StateCreator<T, [], []>, persistOptions: Persi
 - `stateCreatorFn`: A function that takes `set` function, `get` function and `store` as arguments.
   Usually, you will return an object with the methods you want to expose.
 - `persistOptions`: An object to define storage options.
-  - `name`: A unique name of the item for your store in the storage.
+  - `name`: A unique name of the item for your store in the storage. The middleware
+    namespaces it under a `zustand:` prefix and normalizes known legacy prefixes, so the
+    effective key is stable even if the same name was previously stored without a prefix.
+    On the first hydration, an existing unprefixed key is migrated to the namespaced key.
+    The legacy key is removed only after the new value has been written successfully, and
+    concurrent first hydrations share the migration. `clearStorage` removes both the
+    namespaced key and any legacy alias.
   - **optional** `storage`: A `PersistStorage` object used to read and write the persisted state.
     Defaults to `createJSONStorage(() => localStorage)`. The getter function passed to
     `createJSONStorage` is evaluated lazily (only when the storage is first accessed), which

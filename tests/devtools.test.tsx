@@ -215,7 +215,7 @@ it('preserves external action names and payloads with persist', () => {
     { type: 'test-store/increment' },
     { 'test-store': { count: 10, foo: 'bar' } },
   )
-  expect(setItem).toHaveBeenLastCalledWith('test-storage', {
+  expect(setItem).toHaveBeenLastCalledWith('zustand:test-storage', {
     state: { count: 10, foo: 'bar' },
     version: 0,
   })
@@ -228,7 +228,7 @@ it('preserves external action names and payloads with persist', () => {
     { type: 'test-store/increment', payload: 1 },
     { 'test-store': { count: 11, foo: 'bar' } },
   )
-  expect(setItem).toHaveBeenLastCalledWith('test-storage', {
+  expect(setItem).toHaveBeenLastCalledWith('zustand:test-storage', {
     state: { count: 11, foo: 'bar' },
     version: 0,
   })
@@ -238,7 +238,7 @@ it('preserves external action names and payloads with persist', () => {
     { type: 'test-store/reset' },
     { 'test-store': { count: 0, foo: 'baz' } },
   )
-  expect(setItem).toHaveBeenLastCalledWith('test-storage', {
+  expect(setItem).toHaveBeenLastCalledWith('zustand:test-storage', {
     state: { count: 0, foo: 'baz' },
     version: 0,
   })
