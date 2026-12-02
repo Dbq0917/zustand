@@ -1,7 +1,7 @@
 /// <reference types="node" />
 
 import { StrictMode, useEffect } from 'react'
-import { act, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { create } from 'zustand'
 import { createJSONStorage, persist } from 'zustand/middleware'
@@ -1062,6 +1062,148 @@ describe('persist middleware with async configuration', () => {
     expect(migrationCount).toBe(2)
     // Final state should be from second hydration's migration
     expect(useBoundStore.getState().count).toBe(10)
+  })
+
+  it('keeps locally edited keys when the full readback lands (only unmodified keys come from storage)', async () => {
+    const setItemSpy = vi.fn()
+    const storage = {
+      getItem: async () => {
+        await sleep(20)
+        return JSON.stringify({
+          state: { status: 'all', sort: 'oldest', page: 3 },
+          version: 0,
+        })
+      },
+      setItem: setItemSpy,
+      removeItem: () => {},
+    }
+
+    const useBoundStore = create(
+      persist(
+        () => ({
+          status: 'all',
+          sort: 'newest',
+          page: 1,
+        }),
+        {
+          name: 'filter-panel',
+          storage: createJSONStorage(() => storage),
+        },
+      ),
+    )
+
+    function FilterPanel() {
+      const { status, sort, page } = useBoundStore()
+      const statusLabel =
+        status === 'all' ? '全部' : status === 'pending' ? '待处理' : '已完成'
+      return (
+        <div>
+          <div>筛选：{statusLabel}</div>
+          <div>
+            排序：{sort} · 第 {page} 页
+          </div>
+          <button
+            type="button"
+            onClick={() => useBoundStore.setState({ status: 'pending' })}
+          >
+            选择待处理并提交
+          </button>
+        </div>
+      )
+    }
+
+    render(<FilterPanel />)
+
+    // The first paint renders the initial values immediately and never waits
+    // for the IndexedDB readback.
+    expect(screen.getByText('筛选：全部')).toBeInTheDocument()
+    expect(screen.getByText('排序：newest · 第 1 页')).toBeInTheDocument()
+
+    // The readback is still in flight when the user picks 待处理 and submits.
+    await act(() => vi.advanceTimersByTimeAsync(10))
+    fireEvent.click(screen.getByRole('button', { name: '选择待处理并提交' }))
+    expect(screen.getByText('筛选：待处理')).toBeInTheDocument()
+
+    // The stale full readback lands; the edited key keeps the local value,
+    // while the unmodified keys are refreshed from storage.
+    await act(() => vi.advanceTimersByTimeAsync(10))
+
+    expect(useBoundStore.getState()).toEqual({
+      status: 'pending',
+      sort: 'oldest',
+      page: 3,
+    })
+    expect(screen.getByText('筛选：待处理')).toBeInTheDocument()
+    expect(screen.getByText('排序：oldest · 第 3 页')).toBeInTheDocument()
+
+    // The submit write persisted the new filter, and the hydration did not
+    // write the stale readback back, so storage keeps the user's choice.
+    expect(setItemSpy).toHaveBeenCalledTimes(1)
+    expect(setItemSpy).toHaveBeenCalledWith(
+      'filter-panel',
+      JSON.stringify({
+        state: { status: 'pending', sort: 'newest', page: 1 },
+        version: 0,
+      }),
+    )
+  })
+
+  it('applies a full readback to every key when nothing was edited during hydration', async () => {
+    const storage = {
+      getItem: async () => {
+        await sleep(10)
+        return JSON.stringify({
+          state: { status: 'done', sort: 'oldest', page: 7 },
+          version: 0,
+        })
+      },
+      setItem: () => {},
+      removeItem: () => {},
+    }
+
+    const useBoundStore = create(
+      persist(
+        () => ({
+          status: 'all',
+          sort: 'newest',
+          page: 1,
+        }),
+        {
+          name: 'filter-panel',
+          storage: createJSONStorage(() => storage),
+        },
+      ),
+    )
+
+    function FilterPanel() {
+      const { status, sort, page } = useBoundStore()
+      const statusLabel =
+        status === 'all' ? '全部' : status === 'pending' ? '待处理' : '已完成'
+      return (
+        <div>
+          <div>筛选：{statusLabel}</div>
+          <div>
+            排序：{sort} · 第 {page} 页
+          </div>
+        </div>
+      )
+    }
+
+    render(<FilterPanel />)
+    expect(screen.getByText('筛选：全部')).toBeInTheDocument()
+    expect(screen.getByText('排序：newest · 第 1 页')).toBeInTheDocument()
+
+    await act(() => vi.advanceTimersByTimeAsync(10))
+
+    // With no interleaved local edit, the full stored state applies as usual.
+    expect(useBoundStore.getState()).toEqual({
+      status: 'done',
+      sort: 'oldest',
+      page: 7,
+    })
+    expect(useBoundStore.persist.hasHydrated()).toBe(true)
+    expect(screen.getByText('筛选：已完成')).toBeInTheDocument()
+    expect(screen.getByText('排序：oldest · 第 7 页')).toBeInTheDocument()
   })
 })
 

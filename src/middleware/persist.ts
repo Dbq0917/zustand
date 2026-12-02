@@ -106,8 +106,18 @@ export interface PersistOptions<
   /**
    * A function to perform custom hydration merges when combining the stored state with the current one.
    * By default, this function does a shallow merge.
+   * The optional third argument `changedKeys` lists the top-level state keys
+   * written by local updates while the hydration read was in flight. The
+   * default merge keeps the current (local) values for those keys and takes
+   * the persisted values for every other key, so an interleaved edit is never
+   * overwritten by a stale read. Custom merges can use the same set to
+   * implement a race-safe merge.
    */
-  merge?: (persistedState: unknown, currentState: S) => S
+  merge?: (
+    persistedState: unknown,
+    currentState: S,
+    changedKeys?: ReadonlySet<string>,
+  ) => S
 
   /**
    * An optional boolean that will prevent the persist middleware from triggering hydration on initialization,
@@ -179,10 +189,31 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
     storage: createJSONStorage<S, void>(() => window.localStorage),
     partialize: (state: S) => state,
     version: 0,
-    merge: (persistedState: unknown, currentState: S) => ({
-      ...currentState,
-      ...(persistedState as object),
-    }),
+    merge: (
+      persistedState: unknown,
+      currentState: S,
+      changedKeys?: ReadonlySet<string>,
+    ) => {
+      const mergedState = {
+        ...currentState,
+        ...(persistedState as object),
+      } as S
+      if (changedKeys && changedKeys.size > 0) {
+        const currentRecord = currentState as Record<string, unknown>
+        const mergedRecord = mergedState as Record<string, unknown>
+        for (const key of changedKeys) {
+          // '*' marks a whole-state replacement (e.g. a non-object state or
+          // `setState(next, true)`); keep the entire live state in that case.
+          if (key === '*') {
+            return currentState
+          }
+          if (Object.prototype.hasOwnProperty.call(currentRecord, key)) {
+            mergedRecord[key] = currentRecord[key]
+          }
+        }
+      }
+      return mergedState
+    },
     ...baseOptions,
   }
 
@@ -190,6 +221,10 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
   // Counter to track hydration versions and prevent race conditions
   // when multiple rehydrate() calls happen concurrently
   let hydrationVersion = 0
+  // Top-level keys changed by local writes during the active hydration
+  // readback. It is reset when a hydration starts and cleared once the
+  // merged state has been applied; null means no readback is in flight.
+  let hydrationDirtyKeys: Set<string> | null = null
   const hydrationListeners = new Set<PersistListener<S>>()
   const finishHydrationListeners = new Set<PersistListener<S>>()
   let storage = options.storage
@@ -215,16 +250,52 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
     })
   }
 
+  // Record the keys a local write touched while a hydration read is pending.
+  // Comparing the state before and after the write keeps this correct for
+  // object partials, function updaters and `replace` writes alike, and only
+  // the store's own write layer (not the hydration `set`) is observed.
+  const recordLocalWrite = (previousState: S) => {
+    if (!hydrationDirtyKeys) {
+      return
+    }
+    const nextState = get()
+    if (
+      previousState !== null &&
+      typeof previousState === 'object' &&
+      nextState !== null &&
+      typeof nextState === 'object'
+    ) {
+      const previousRecord = previousState as Record<string, unknown>
+      const nextRecord = nextState as Record<string, unknown>
+      for (const key of Object.keys(nextRecord)) {
+        if (!Object.is(previousRecord[key], nextRecord[key])) {
+          hydrationDirtyKeys.add(key)
+        }
+      }
+      for (const key of Object.keys(previousRecord)) {
+        if (!(key in nextRecord)) {
+          hydrationDirtyKeys.add(key)
+        }
+      }
+    } else {
+      hydrationDirtyKeys.add('*')
+    }
+  }
+
   const savedSetState = api.setState
 
   api.setState = (...args) => {
+    const previousState = get()
     savedSetState(...(args as Parameters<typeof savedSetState>))
+    recordLocalWrite(previousState)
     return setItem()
   }
 
   const configResult = config(
     (...args) => {
+      const previousState = get()
       set(...(args as Parameters<typeof set>))
+      recordLocalWrite(previousState)
       return setItem()
     },
     get,
@@ -250,6 +321,9 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
     // Increment version to invalidate any in-flight hydration
     const currentVersion = ++hydrationVersion
     hasHydrated = false
+    // A new readback starts a fresh race window: only writes after this point
+    // are considered interleaved with this hydration.
+    hydrationDirtyKeys = new Set<string>()
     hydrationListeners.forEach((cb) => cb(get() ?? configResult))
 
     const postRehydrationCallback =
@@ -288,9 +362,11 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
           return
         }
         const [migrated, migratedState] = migrationResult
+        const currentState = get() ?? configResult
         stateFromStorage = options.merge(
           migratedState as S,
-          get() ?? configResult,
+          currentState,
+          hydrationDirtyKeys ?? undefined,
         )
 
         set(stateFromStorage as S, true)
@@ -303,6 +379,10 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
         if (currentVersion !== hydrationVersion) {
           return
         }
+        // The readback merge is done; writes from the post-rehydration
+        // callback happen after the race window and must not be preserved
+        // against this hydration.
+        hydrationDirtyKeys = null
         postRehydrationCallback?.(get(), undefined)
 
         // It's possible that 'postRehydrationCallback' updated the state. To ensure
@@ -321,6 +401,7 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
           if (currentVersion !== hydrationVersion) {
             return
           }
+          hydrationDirtyKeys = null
           postRehydrationCallback?.(undefined, e)
         },
       )
@@ -339,6 +420,7 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
     },
     clearStorage: () => {
       ++hydrationVersion
+      hydrationDirtyKeys = null
       storage?.removeItem(options.name)
     },
     getOptions: () => options,

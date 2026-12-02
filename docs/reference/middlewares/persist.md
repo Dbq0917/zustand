@@ -68,7 +68,12 @@ persist<T, U = T>(stateCreatorFn: StateCreator<T, [], []>, persistOptions: Persi
     doesn't match, it won't be used.
   - **optional** `migrate`: A function to migrate persisted state if the version mismatch occurs.
   - **optional** `merge`: A function for custom logic when merging persisted state with the current
-    state during rehydration. Defaults to a shallow merge.
+    state during rehydration. Defaults to a shallow merge. While an asynchronous storage read is in
+    flight, the middleware records the top-level keys changed by local writes and passes them to
+    `merge` as a third `changedKeys: ReadonlySet<string>` argument. The default merge keeps the live
+    values for those keys and takes the persisted values for every other key, so an edit made during
+    a slow readback (for example from IndexedDB) is not overwritten by the stale stored value. A
+    custom `merge` receives the same set and may use it to implement its own race-safe merge.
   - **optional** `skipHydration`: Defaults to `false`. If `true`, the middleware won't
     automatically rehydrate the state on initialization. Use `rehydrate` function manually in this
     case. This is useful for server-side rendering (SSR) applications.
