@@ -133,4 +133,51 @@ describe('subscribe()', () => {
     expect(spy1).not.toHaveBeenCalled()
     expect(spy2).toHaveBeenCalledTimes(1)
   })
+
+  it('should queue a write back from inside a listener and notify in order', () => {
+    const calls: Array<[number, number, string]> = []
+    const useBoundStore = create(() => ({ value: 0, derived: 0 }))
+
+    useBoundStore.subscribe((state, prevState) => {
+      calls.push([state.value, prevState.value, 'derived-writer'])
+      if (state.value === 1 && state.derived !== 1) {
+        useBoundStore.setState({ derived: 1 })
+      }
+    })
+    useBoundStore.subscribe((state, prevState) => {
+      calls.push([state.value, prevState.value, 'reader'])
+    })
+
+    useBoundStore.setState({ value: 1 })
+
+    expect(calls).toEqual([
+      [1, 0, 'derived-writer'],
+      [1, 0, 'reader'],
+      [1, 1, 'derived-writer'],
+      [1, 1, 'reader'],
+    ])
+    expect(useBoundStore.getState()).toEqual({ value: 1, derived: 1 })
+  })
+
+  it('should keep iterating a snapshot when a listener unsubscribes mid-batch', () => {
+    const first = vi.fn()
+    const second = vi.fn()
+    const useBoundStore = create(() => ({ count: 0 }))
+
+    let unsubscribeSecond = () => {}
+    useBoundStore.subscribe((state) => {
+      first(state.count)
+      unsubscribeSecond()
+    })
+    unsubscribeSecond = useBoundStore.subscribe((state) => {
+      second(state.count)
+    })
+
+    useBoundStore.setState({ count: 1 })
+    useBoundStore.setState({ count: 2 })
+
+    expect(first).toHaveBeenCalledTimes(2)
+    expect(second).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledWith(1)
+  })
 })

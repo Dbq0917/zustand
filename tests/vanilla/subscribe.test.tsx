@@ -131,4 +131,80 @@ describe('subscribe()', () => {
     expect(spy).toHaveBeenCalledTimes(1)
     expect(spy).toHaveBeenCalledWith(1, 1)
   })
+
+  it('should queue a write back from inside a listener and notify in order', () => {
+    const calls: Array<[number, number, string]> = []
+    const { setState, getState, subscribe } = createStore(() => ({
+      value: 0,
+      derived: 0,
+    }))
+
+    // A component writes a derived value back from its subscription callback.
+    subscribe((state, prevState) => {
+      calls.push([state.value, prevState.value, 'derived-writer'])
+      if (state.value === 1 && state.derived !== 1) {
+        setState({ derived: 1 })
+      }
+    })
+    subscribe((state, prevState) => {
+      calls.push([state.value, prevState.value, 'reader'])
+    })
+
+    setState({ value: 1 })
+
+    // The outer write notifies first, then the queued write-back notifies with
+    // its own previous/current pair; every listener sees matching pairs.
+    expect(calls).toEqual([
+      [1, 0, 'derived-writer'],
+      [1, 0, 'reader'],
+      [1, 1, 'derived-writer'],
+      [1, 1, 'reader'],
+    ])
+    expect(getState()).toEqual({ value: 1, derived: 1 })
+  })
+
+  it('should keep iterating a snapshot when a listener unsubscribes mid-batch', () => {
+    const first = vi.fn()
+    const second = vi.fn()
+    const { setState, subscribe } = createStore(() => ({ value: 0 }))
+
+    let unsubscribeSecond = () => {}
+    subscribe((state) => {
+      first(state.value)
+      // Unsubscribe the next listener while the current batch is being
+      // delivered. The snapshot taken before iteration keeps it in this batch.
+      unsubscribeSecond()
+    })
+    unsubscribeSecond = subscribe((state) => {
+      second(state.value)
+    })
+
+    setState({ value: 1 })
+    setState({ value: 2 })
+
+    expect(first).toHaveBeenCalledTimes(2)
+    expect(first).toHaveBeenNthCalledWith(1, 1)
+    expect(first).toHaveBeenNthCalledWith(2, 2)
+    // Still delivered for the batch it unsubscribed during, then never again.
+    expect(second).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledWith(1)
+  })
+
+  it('should recover queue state after a listener throws', () => {
+    const { setState, getState, subscribe } = createStore(() => ({ value: 0 }))
+
+    subscribe(() => {
+      throw new Error('boom')
+    })
+
+    expect(() => setState({ value: 1 })).toThrow('boom')
+
+    // A throwing listener aborts the current notification batch (matching the
+    // previous forEach behavior), but must not wedge the store: later updates
+    // still apply state and run the notification loop again.
+    expect(() => setState({ value: 2 })).toThrow('boom')
+    expect(getState().value).toBe(2)
+    expect(() => setState({ value: 3 })).toThrow('boom')
+    expect(getState().value).toBe(3)
+  })
 })

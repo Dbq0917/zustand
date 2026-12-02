@@ -757,4 +757,34 @@ describe('persist middleware with sync configuration', () => {
     expect(useBoundStore.persist.hasHydrated()).toBe(true)
     expect(setItem).toBeCalledTimes(0)
   })
+
+  it('persists only the final state once when a listener writes back', () => {
+    const { storage, setItemSpy } = createPersistentStore(null)
+
+    const useBoundStore = create(
+      persist(() => ({ count: 0, selected: 0 }), {
+        name: 'test-storage',
+        storage: createJSONStorage(() => storage),
+      }),
+    )
+
+    // A subscriber derives a value and writes it back during the same update.
+    useBoundStore.subscribe((state) => {
+      if (state.count === 1 && state.selected !== 1) {
+        useBoundStore.setState({ selected: 1 })
+      }
+    })
+
+    useBoundStore.setState({ count: 1 })
+
+    expect(useBoundStore.getState()).toEqual({ count: 1, selected: 1 })
+    expect(setItemSpy).toBeCalledTimes(1)
+    expect(setItemSpy).toBeCalledWith(
+      'test-storage',
+      JSON.stringify({
+        state: { count: 1, selected: 1 },
+        version: 0,
+      }),
+    )
+  })
 })

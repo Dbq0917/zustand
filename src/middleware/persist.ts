@@ -1,6 +1,7 @@
 import type {
   StateCreator,
   StoreApi,
+  StoreApiInternals,
   StoreMutatorIdentifier,
 } from '../vanilla.ts'
 
@@ -217,15 +218,27 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
 
   const savedSetState = api.setState
 
+  // Reentrant writes from inside subscribe callbacks are queued by the store
+  // and drained before this settles, so the callback always sees the final
+  // state of an outer update and persists it exactly once.
+  let lastSetItemResult: unknown
+  let isHydrating = false
+  ;(api as StoreApiInternals<S>).subscribeSettled(() => {
+    if (isHydrating) {
+      return
+    }
+    lastSetItemResult = setItem()
+  })
+
   api.setState = (...args) => {
     savedSetState(...(args as Parameters<typeof savedSetState>))
-    return setItem()
+    return lastSetItemResult
   }
 
   const configResult = config(
     (...args) => {
       set(...(args as Parameters<typeof set>))
-      return setItem()
+      return lastSetItemResult
     },
     get,
     api,
@@ -293,7 +306,14 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
           get() ?? configResult,
         )
 
-        set(stateFromStorage as S, true)
+        // Internal hydration write: the subscription must not persist it;
+        // the migrated branch below (or nothing) owns the storage write.
+        isHydrating = true
+        try {
+          set(stateFromStorage as S, true)
+        } finally {
+          isHydrating = false
+        }
         if (migrated) {
           return setItem()
         }
